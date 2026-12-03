@@ -1090,35 +1090,149 @@
         });
       }
 
-      var writeErrors = [];
+      // ---- SAFETY PRE-FLIGHT (added 03/12/2026) -------------------------
+      // Reverse used to blindly restore `before` at the ROW NUMBER captured
+      // when the action ran. Rows on a month sheet move afterwards (deletes
+      // shift rows up, and a "Total ..."-named expense used to make every
+      // later add insert a row above it), so a stale row number silently
+      // blanked a DIFFERENT entry -- e.g. reversing the 03/12 duplicate
+      // ฿5,760 expense would have wiped the ฿685 calendar line. Now every
+      // write is checked first: the logged row must still hold exactly what
+      // this entry wrote, or the entry is found again by its content (only
+      // if exactly one row matches). If anything can't be located safely,
+      // NOTHING is written and the user is told to fix it on Accounts.
+      //
+      // Also: an expense/income ADD is now reversed through the server's own
+      // delete action, not a raw cell restore. The add's bike split (and its
+      // notes) were never part of the logged writes, so the old raw restore
+      // left the bikes sheet still carrying the amount. Delete undoes bikes,
+      // cash, Wise/Revolut deposit totals, expense-type totals and notes,
+      // then recomputes the month. The add's separately-logged cash/deposit
+      // entries are marked reversed with it so nothing is undone twice.
+      var MONTH_FILES_R = ['January', 'February', 'march', 'april', 'may', 'June',
+        'July', 'August', 'September', 'October', 'November', 'December'];
+      function monthIndexForSheet(name) {
+        var n = String(name || '').toLowerCase();
+        for (var mi = 0; mi < MONTH_FILES_R.length; mi++) if (MONTH_FILES_R[mi].toLowerCase() === n) return mi;
+        return -1;
+      }
+      function cellEq(a, b) {
+        var x = (a === null || a === undefined) ? '' : String(a).trim();
+        var y = (b === null || b === undefined) ? '' : String(b).trim();
+        if (x === y) return true;
+        var nx = Number(x), ny = Number(y);
+        return x !== '' && y !== '' && !isNaN(nx) && !isNaN(ny) && nx === ny;
+      }
+      function rowHolds(r, cols, vals) {
+        r = r || [];
+        for (var ci = 0; ci < (cols || []).length; ci++) if (!cellEq(r[cols[ci] - 1], (vals || [])[ci])) return false;
+        return true;
+      }
+      function allBlank(vals) {
+        return !(vals || []).some(function (v) { return v !== '' && v !== null && v !== undefined; });
+      }
+      var preflightCache = {};
+      async function preflightSheet(sheet, year) {
+        var k = sheet + '|' + (year || '');
+        if (!preflightCache[k]) preflightCache[k] = await fetchSheetWithMeta(sheet, year || undefined);
+        return preflightCache[k].rows || [];
+      }
+      var ADD_VIA_DELETE = { addExpenseRowFromJson: 'deleteExpense', addIncomeRowFromJson: 'deleteIncome' };
+      var LINKED_ACTIONS = ['appendCashExpenseRowFromJson', 'appendCashSheetRowFromJson',
+        'processDepositForPaymentFromJson', 'consumeDepositFromJson'];
+      var plan = [];
+      var problems = [];
+      var siblingIds = [];
+      var thisYear = new Date().getFullYear();
       for (var g = 0; g < toReverse.length; g++) {
-        var writes = toReverse[g].writes || [];
-        for (var i = 0; i < writes.length; i++) {
-          var w = writes[i];
-          try {
-            const { rows, modifiedTime } = await fetchSheetWithMeta(w.sheet, w.year || undefined);
-            var newRows = rows.map(function (r) { return r.slice(); });
-            var rowIdx = w.row - 1;
-            if (!newRows[rowIdx]) throw new Error('row ' + w.row + ' no longer exists on this sheet');
-            var targetRow = newRows[rowIdx].slice();
-            (w.cols || []).forEach(function (col1, ci) {
-              while (targetRow.length < col1) targetRow.push('');
-              if (w.delta) {
-                // Running total (bikes-sheet monthly income etc., added
-                // 12/10/2026): take back only what this action added,
-                // so income recorded on the same bike since is kept.
-                var curN = Number(targetRow[col1 - 1]); if (isNaN(curN)) curN = 0;
-                var addedN = (Number((w.after || [])[ci]) || 0) - (Number((w.before || [])[ci]) || 0);
-                targetRow[col1 - 1] = curN - addedN;
-              } else {
-                targetRow[col1 - 1] = (w.before || [])[ci];
-              }
-            });
-            newRows[rowIdx] = targetRow;
-            await writeSheetJson(w.sheet, newRows, modifiedTime, w.year || undefined);
-          } catch (e) {
-            writeErrors.push((w.sheet || '') + (w.year ? (' ' + w.year) : '') + ' row ' + w.row + ': ' + e.message);
+        var ent = toReverse[g];
+        var ws = ent.writes || [];
+        var viaDelete = (ADD_VIA_DELETE[ent.action] && ws.length === 1 && ws[0].year) ? ADD_VIA_DELETE[ent.action] : null;
+        if (viaDelete && Number(ws[0].year) !== thisYear) {
+          problems.push('"' + (ent.summary || ent.action) + '" is from ' + ws[0].year + ' -- delete it on the Accounts page instead');
+          continue;
+        }
+        for (var i = 0; i < ws.length; i++) {
+          var w = ws[i];
+          if (w.delta) { plan.push({ entry: ent, w: w, row: w.row, viaDelete: null }); continue; }
+          var sh = await preflightSheet(w.sheet, w.year);
+          var target = null;
+          if (rowHolds(sh[w.row - 1], w.cols, w.after)) {
+            target = w.row;
+          } else if (!allBlank(w.after)) {
+            var hits = [];
+            for (var ri = 1; ri < sh.length; ri++) if (rowHolds(sh[ri], w.cols, w.after)) hits.push(ri + 1);
+            if (hits.length === 1) target = hits[0];
           }
+          if (!target) {
+            problems.push((w.sheet || '') + (w.year ? (' ' + w.year) : '') + ' row ' + w.row +
+              ' no longer holds what this entry wrote (it was edited, deleted or moved since)');
+            continue;
+          }
+          plan.push({ entry: ent, w: w, row: target, viaDelete: viaDelete });
+        }
+        if (viaDelete) {
+          var label = String((ws[0].after || [])[1] || '').trim();
+          var t0 = Date.parse(ent.ts);
+          (logRows || []).forEach(function (x) {
+            if (!x || x.id === ent.id || LINKED_ACTIONS.indexOf(x.action) === -1) return;
+            if (!(Math.abs(Date.parse(x.ts) - t0) <= 20000)) return;
+            if (!label || String(x.summary || '').indexOf(label) === -1) return;
+            if (x.reversed) {
+              problems.push('the cash/deposit part of "' + (ent.summary || ent.action) +
+                '" was already reversed on its own -- delete the entry on the Accounts page instead');
+            } else {
+              siblingIds.push(x.id);
+            }
+          });
+        }
+      }
+      if (problems.length) {
+        throw new Error('Nothing was changed. ' + problems.join('; ') +
+          '. Please correct it from the Accounts page (Edit / Delete) instead.');
+      }
+
+      var writeErrors = [];
+      for (var pi = 0; pi < plan.length; pi++) {
+        var p = plan[pi];
+        var w = p.w;
+        try {
+          if (p.viaDelete) {
+            var monthIdx = monthIndexForSheet(w.sheet);
+            if (monthIdx === -1) throw new Error('unknown month sheet "' + w.sheet + '"');
+            var dr = await fetch('/api/accounts/write', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: p.viaDelete, monthIndex: monthIdx, row: p.row })
+            });
+            var dj = await dr.json().catch(function () { return {}; });
+            if (dj && dj.needsDisambiguation) throw new Error('more than one matching cash-sheet row -- delete it on the Accounts page so you can pick the right one');
+            if (!dr.ok || !dj || !dj.success) throw new Error((dj && dj.error) || ('HTTP ' + dr.status));
+            if (dj.warnings && dj.warnings.length) writeErrors.push(dj.warnings.join(' '));
+            continue;
+          }
+          const { rows, modifiedTime } = await fetchSheetWithMeta(w.sheet, w.year || undefined);
+          var newRows = rows.map(function (r) { return r.slice(); });
+          var rowIdx = p.row - 1;
+          if (!newRows[rowIdx]) throw new Error('row ' + p.row + ' no longer exists on this sheet');
+          var targetRow = newRows[rowIdx].slice();
+          (w.cols || []).forEach(function (col1, ci) {
+            while (targetRow.length < col1) targetRow.push('');
+            if (w.delta) {
+              // Running total (bikes-sheet monthly income etc., added
+              // 12/10/2026): take back only what this action added,
+              // so income recorded on the same bike since is kept.
+              var curN = Number(targetRow[col1 - 1]); if (isNaN(curN)) curN = 0;
+              var addedN = (Number((w.after || [])[ci]) || 0) - (Number((w.before || [])[ci]) || 0);
+              targetRow[col1 - 1] = curN - addedN;
+            } else {
+              targetRow[col1 - 1] = (w.before || [])[ci];
+            }
+          });
+          newRows[rowIdx] = targetRow;
+          await writeSheetJson(w.sheet, newRows, modifiedTime, w.year || undefined);
+        } catch (e) {
+          writeErrors.push((w.sheet || '') + (w.year ? (' ' + w.year) : '') + ' row ' + p.row + ': ' + e.message);
         }
       }
 
@@ -1184,7 +1298,7 @@
       // offering a "Reverse" button that will never fully succeed. Retries
       // on a write conflict since another log append could have landed in
       // between.
-      var idsToMark = toReverse.map(function (x) { return x.id; });
+      var idsToMark = toReverse.map(function (x) { return x.id; }).concat(siblingIds);
       for (var attempt = 0; attempt < 3; attempt++) {
         const { rows: curRows, modifiedTime: curModifiedTime } = await fetchSheetWithMeta('transactionLog');
         var updated = (curRows || []).slice();
