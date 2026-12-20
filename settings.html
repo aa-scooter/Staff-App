@@ -357,6 +357,30 @@
   </div>
 
   <div class="settings-section">
+    <h2>Full export for AI</h2>
+    <div class="desc">
+      Everything in one easy-to-read workbook: bikes rented and available, who has them, when they're
+      due back, customers, contracts, accounts, deposits and service records. Passport numbers, phone
+      numbers and document links are left out. It does include accounts, so share it with care.
+    </div>
+    <label style="display:flex; align-items:center; gap:10px; font-size:13.5px; font-weight:500; cursor:pointer; margin-bottom:6px;">
+      <input type="checkbox" id="exportNightly" disabled style="width:18px; height:18px; accent-color:var(--petrol);">
+      Save to a private Google Sheet every night
+    </label>
+    <div class="settings-hint" style="margin:0 0 14px;">
+      Runs between 11pm and midnight, even when your computer is off. It keeps its own encrypted
+      Google login until you turn it off here; signing out doesn't stop it.
+    </div>
+    <div id="exportInfo" class="settings-hint" style="margin:0 0 14px;">Checking…</div>
+    <div style="display:flex; flex-wrap:wrap; gap:8px;">
+      <button type="button" class="settings-action-btn" id="exportRunBtn">Update Google Sheet now</button>
+      <button type="button" class="settings-action-btn" id="exportXlsxBtn">Download everything</button>
+      <button type="button" class="settings-action-btn" id="exportCsvBtn">Download fleet CSV</button>
+    </div>
+    <div class="settings-status" id="exportStatus"></div>
+  </div>
+
+  <div class="settings-section">
     <h2>Backups</h2>
     <div class="desc">
       A snapshot of all the live data, kept for 30 days so you can recover from a bad edit or
@@ -1504,6 +1528,89 @@
       });
   }
 
+  // =====================================================================
+  // Full export for AI (added 20/12/2026) -- see lib/fullExport.js.
+  // =====================================================================
+  function initFullExportWidget() {
+    var box = document.getElementById('exportNightly');
+    var info = document.getElementById('exportInfo');
+    var statusEl = document.getElementById('exportStatus');
+    var buttons = ['exportRunBtn', 'exportXlsxBtn', 'exportCsvBtn'].map(function (id) { return document.getElementById(id); });
+    var redisReady = false;
+
+    function setStatus(msg, isError) {
+      statusEl.classList.toggle('show', !!msg);
+      statusEl.textContent = msg || '';
+      statusEl.style.color = isError ? '#c0392b' : '#2F855A';
+    }
+    function setBusy(busy) {
+      buttons.forEach(function (b) { b.disabled = busy; });
+      box.disabled = busy || !redisReady;
+    }
+    function post(action) {
+      return fetch('/api/admin/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: action })
+      }).then(function (r) { return r.json(); }).then(function (data) {
+        if (!data || !data.success) throw new Error((data && data.error) || 'Please try again.');
+        return data.status;
+      });
+    }
+    function show(s) {
+      redisReady = !!s.available;
+      box.checked = !!s.enabled;
+      box.disabled = !redisReady;
+      var html = s.lastSuccessAt ? 'Last saved ' + escapeHtmlS(fmtTs(s.lastSuccessAt)) : 'Nothing saved yet.';
+      if (s.lastSuccessAt && s.counts) html += ': ' + Number(s.counts.bikes) + ' bikes, ' + Number(s.counts.rented) + ' rented, ' + Number(s.counts.available) + ' available';
+      if (s.fileId) html += '. <a href="https://docs.google.com/spreadsheets/d/' + encodeURIComponent(s.fileId) + '/edit" target="_blank" rel="noopener">Open the Google Sheet</a>';
+      if (s.checks) html += '<br>' + Number(s.checks) + ' thing' + (s.checks === 1 ? '' : 's') + ' to check, listed on the Read me tab.';
+      if (s.lastError) html += '<br><span style="color:#c0392b;">The last try (' + escapeHtmlS(fmtTs(s.lastAttemptAt)) + ') failed: ' + escapeHtmlS(s.lastError) + ' The older export was kept.</span>';
+      if (!redisReady) html += '<br>The nightly option needs the app\'s Redis storage, which isn\'t connected.';
+      info.innerHTML = html;
+    }
+    function refresh() {
+      return post('fullExportStatus').then(show).catch(function (err) { info.textContent = 'Could not check the export: ' + err.message; });
+    }
+    function work(label, job) {
+      setBusy(true);
+      statusEl.classList.add('show'); statusEl.style.color = '';
+      var progress = startPercentProgress(statusEl, null, { label: label, estimatedMs: 12000 });
+      return job().then(function (msg) { progress.stop(); setStatus(msg, false); })
+        .catch(function (err) { progress.stop(); setStatus(err.message, true); })
+        .then(refresh).then(function () { setBusy(false); });
+    }
+    function download(kind) {
+      return fetch('/api/admin/reset?export=' + kind).then(function (r) {
+        if (!r.ok) return r.json().catch(function () { return {}; }).then(function (d) { throw new Error('Download failed: ' + (d.error || 'HTTP ' + r.status)); });
+        var m = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '');
+        return r.blob().then(function (blob) {
+          var a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = m ? m[1] : 'AA Scooters export.' + kind;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(function () { URL.revokeObjectURL(a.href); }, 60000);
+          return 'Downloaded.';
+        });
+      });
+    }
+
+    box.addEventListener('change', function () {
+      if (!box.checked) {
+        work('Turning off', function () { return post('fullExportDisable').then(function () { return 'Nightly export is off. The saved login was deleted.'; }); });
+        return;
+      }
+      work('Turning on and saving the first export', function () {
+        return post('fullExportEnable').then(function () { return post('fullExportRun'); })
+          .then(function () { return 'Nightly export is on, and the first one is saved.'; });
+      });
+    });
+    buttons[0].addEventListener('click', function () { work('Updating', function () { return post('fullExportRun').then(function () { return 'Google Sheet updated.'; }); }); });
+    buttons[1].addEventListener('click', function () { work('Preparing', function () { return download('xlsx'); }); });
+    buttons[2].addEventListener('click', function () { work('Preparing', function () { return download('csv'); }); });
+    refresh();
+  }
+
   function initBackupNowWidget() {
     var btn = document.getElementById('backupNowBtn');
     if (!btn) return;
@@ -1609,6 +1716,7 @@
     initProviderWidget();
     initApiKeysWidget();
     initDataResetWidget();
+    initFullExportWidget();
     initBackupNowWidget();
     initRestoreModal();
     initBackupDeleteModal();

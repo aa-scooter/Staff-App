@@ -63,6 +63,13 @@
 //                                                       above, for
 //                                                       index.html's banner
 //
+// EXTENDED 2026-12-20 to also carry the full business export (see
+// lib/fullExport.js's header comment for the design):
+//   - { action: 'fullExportStatus' | 'fullExportEnable' |
+//       'fullExportDisable' | 'fullExportRun' }
+//   - GET ?export=xlsx | ?export=csv      -> download (signed-in staff only)
+//   - GET ?cron=fullExport                -> nightly run, CRON_SECRET only
+//
 // Deliberately NOT a new file/route: this project already hit Vercel
 // Hobby's 12-Serverless-Function cap once (see PROGRESS.md/
 // BUGFIX_HANDOFF.md's bike-photos-404 saga) consolidating routes into
@@ -87,6 +94,7 @@ const { createAccountsWrites } = require('../../lib/accountsWrites');
 // The nightly cron (handleMonthRolloverCron) is separate and unaffected.
 const CREATE_NEXT_MONTH_SHEET_ENABLED = false;
 const { writeRolloverStatus, readRolloverStatus } = require('../../lib/rolloverStatus');
+const fullExport = require('../../lib/fullExport');
 
 const DATA_DIR = path.join(__dirname, '..', '..', 'data');
 
@@ -202,7 +210,7 @@ async function handleLegacyReset(req, res, { drive, folderId }) {
 }
 
 // ---- New 2026-08-20 backup/restore actions. ----
-async function handleBackupAction(req, res, { drive, folderId }, action, body) {
+async function handleBackupAction(req, res, { drive, folderId, session }, action, body) {
   const effectiveFolderId = folderId || await ensureAppFolder(drive);
 
   if (action === 'backupCreate') {
@@ -213,6 +221,11 @@ async function handleBackupAction(req, res, { drive, folderId }, action, body) {
 
   if (action === 'backupEnsureDaily') {
     const result = await ensureDailyBackup(drive, effectiveFolderId);
+    // About once a day: keep the nightly export's stored login current.
+    if (result.created) {
+      try { await fullExport.refreshNightlyCredential(session, effectiveFolderId); }
+      catch (err) { console.warn('[fullExport] login refresh skipped (non-blocking):', err.message); }
+    }
     sendJson(res, 200, Object.assign({ success: true }, result));
     return;
   }
@@ -476,6 +489,45 @@ async function handleRolloverStatusAction(req, res, { drive, folderId }) {
   sendJson(res, 200, { success: true, status });
 }
 
+// ---- Full export (added 20/12/2026, see lib/fullExport.js). ----
+async function handleFullExportAction(req, res, { drive, folderId, session }, action) {
+  const effectiveFolderId = folderId || await ensureAppFolder(drive);
+  if (action === 'fullExportEnable') await fullExport.enableNightly(session, effectiveFolderId);
+  else if (action === 'fullExportDisable') await fullExport.disableNightly();
+  else if (action === 'fullExportRun') await fullExport.runExportToSheet(drive, effectiveFolderId, 'manual');
+  else if (action !== 'fullExportStatus') {
+    sendJson(res, 400, { success: false, error: `Unknown action "${action}".` });
+    return;
+  }
+  sendJson(res, 200, { success: true, status: await fullExport.getExportStatus() });
+}
+
+const exportDownloadHandler = withDrive(async function handler(req, res, { drive, folderId }) {
+  try {
+    const { tabs, generated } = await fullExport.createFullExport(drive, folderId);
+    const day = generated.slice(0, 10);
+    const csv = req.query.export === 'csv';
+    res.statusCode = 200;
+    res.setHeader('Content-Type', csv ? 'text/csv; charset=utf-8' : fullExport.XLSX_MIME);
+    res.setHeader('Content-Disposition', `attachment; filename="${csv ? 'AA Scooters fleet' : 'AA Scooters full export'} ${day}.${csv ? 'csv' : 'xlsx'}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(csv ? fullExport.fleetCsv(tabs) : require('../../lib/xlsx').buildXlsx(tabs));
+  } catch (err) {
+    sendJson(res, 500, { success: false, error: err.message });
+  }
+});
+
+async function handleFullExportCron(req, res) {
+  const cronSecret = process.env.CRON_SECRET;
+  const authHeader = (req.headers && req.headers['authorization']) || '';
+  if (!cronSecret || authHeader !== `Bearer ${cronSecret}`) {
+    sendJson(res, 401, { success: false, error: 'Unauthorized.' });
+    return;
+  }
+  try { sendJson(res, 200, { success: true, result: await fullExport.runNightlyExport() }); }
+  catch (err) { sendJson(res, 500, { success: false, error: err.message }); }
+}
+
 // Same "define the withDrive-wrapped handler once at module scope" shape
 // api/contract/write.js's own postHandler uses -- avoids rebuilding the
 // wrapper closure on every request.
@@ -508,6 +560,10 @@ const postHandler = withDrive(async function handler(req, res, ctx) {
       await handleRolloverStatusAction(req, res, ctx);
       return;
     }
+    if (String(action).startsWith('fullExport')) {
+      await handleFullExportAction(req, res, ctx, action);
+      return;
+    }
     await handleBackupAction(req, res, ctx, action, body);
   } catch (err) {
     sendJson(res, 500, { success: false, error: err.message });
@@ -517,6 +573,12 @@ const postHandler = withDrive(async function handler(req, res, ctx) {
 module.exports = async function handler(req, res) {
   if (req.method === 'GET' && req.query && req.query.cron === 'monthRollover') {
     return handleMonthRolloverCron(req, res);
+  }
+  if (req.method === 'GET' && req.query && req.query.cron === 'fullExport') {
+    return handleFullExportCron(req, res);
+  }
+  if (req.method === 'GET' && req.query && (req.query.export === 'xlsx' || req.query.export === 'csv')) {
+    return exportDownloadHandler(req, res);
   }
   return postHandler(req, res);
 };

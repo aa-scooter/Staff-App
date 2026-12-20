@@ -60,6 +60,10 @@ Anton's local copy all match.
 
 ## Already done (so nobody redoes them)
 
+- 20 Dec: Full export for AI (Settings): nightly private Google Sheet, plus
+  download. Built and tested on the August data; needs push, then one live
+  check against Bikes Status and a look the morning after the first nightly run.
+  Design notes: lib/fullExport.js.
 - 30 Oct: Return finds deposit by booking link; looser name match; pick list
   by payment method; stuck "didn't save" banner buttons fixed (`90bab13`,
   `3ec3fe1`, `6190144`).
