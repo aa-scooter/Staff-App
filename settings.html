@@ -403,6 +403,18 @@
     </div>
   </div>
 
+  <div class="settings-section">
+    <h2>Move to another Google account</h2>
+    <div class="desc">
+      Loads a saved "AA Scooters App Data" folder into the Google account you're signed in with now.
+      For starting again if the old account is lost. It only works on an empty account: if this login
+      already has customers or contracts, nothing is changed.
+    </div>
+    <input type="file" id="moveInFiles" webkitdirectory multiple style="display:none;">
+    <button type="button" class="settings-action-btn" id="moveInBtn">Choose App Data folder</button>
+    <div class="settings-status" id="moveInStatus"></div>
+  </div>
+
   <div class="settings-section danger">
     <h2>Data (testing)</h2>
     <div class="desc">Overwrites the live Drive data with whatever's bundled in the current deploy. Use to recover from bad test data -- stop using this once you trust the live data.</div>
@@ -1611,6 +1623,62 @@
     refresh();
   }
 
+  // =====================================================================
+  // Move to another Google account (added 20/12/2026). Saves each JSON file
+  // through the normal /api/data route, so the APP creates it in the new
+  // Drive: files merely uploaded by hand can be read by the app but not
+  // saved to (drive.file scope). Never overwrites: refuses outright if this
+  // login already has customers or contracts.
+  // =====================================================================
+  var MOVE_IN_SKIP = ['ai_keys.json', 'ai_provider.json', 'calendar_auth.json', 'backupLock.json', '_manifest.json'];
+  function pickMoveInFiles(list) {
+    return Array.prototype.filter.call(list, function (f) {
+      var path = f.webkitRelativePath || f.name;
+      return /\.json$/i.test(f.name) && !/(^|\/)Backups\//.test(path) && MOVE_IN_SKIP.indexOf(f.name) === -1;
+    });
+  }
+  async function moveIn(files, say) {
+    var names = files.map(function (f) { return f.name; });
+    ['customer.json', 'Contract.json', 'Parts_and_Oil_change.json', 'cash.json'].forEach(function (need) {
+      if (names.indexOf(need) === -1) throw new Error('That folder has no ' + need + '. Choose the unzipped "AA Scooters App Data" folder.');
+    });
+    names.forEach(function (n, i) { if (names.indexOf(n) !== i) throw new Error('That folder holds two copies of ' + n + '. Choose just the "AA Scooters App Data" folder.'); });
+    // Read everything first, so a damaged file stops this before any save.
+    var loads = [], skipped = [];
+    for (var i = 0; i < files.length; i++) {
+      var rows;
+      try { rows = JSON.parse(await files[i].text()); } catch (e) { throw new Error(files[i].name + ' is damaged. Nothing was changed.'); }
+      if (!Array.isArray(rows)) { skipped.push(files[i].name); continue; } // status/log files the app recreates
+      if (files[i].size > 4000000) { skipped.push(files[i].name); continue; } // over the server's upload limit
+      var m = /^(.+)_(\d{4})\.json$/.exec(files[i].name);
+      loads.push({ sheet: m ? m[1] : files[i].name.slice(0, -5), year: m ? m[2] : undefined, rows: rows });
+    }
+    say('Checking this account is empty…');
+    var live = await Promise.all([fetchSheetWithMeta('customer'), fetchSheetWithMeta('Contract')]);
+    if (live.some(function (x) { return x.rows.length > 0; })) throw new Error('This Google account already has app data, so nothing was changed.');
+    // Customers and contracts go LAST: if this stops halfway the account
+    // still counts as empty, and it can simply be run again.
+    var last = ['customer', 'Contract'];
+    loads.sort(function (a, b) { return last.indexOf(a.sheet) - last.indexOf(b.sheet); });
+    for (var j = 0; j < loads.length; j++) {
+      say('Saving ' + (j + 1) + ' of ' + loads.length + '…');
+      await writeSheetJson(loads[j].sheet, loads[j].rows, null, loads[j].year);
+    }
+    return 'Done. ' + loads.length + ' files loaded.' + (skipped.length ? ' Not loaded: ' + skipped.join(', ') + '.' : '') + ' Check Bikes Status and Accounts.';
+  }
+  function initMoveInWidget() {
+    var btn = document.getElementById('moveInBtn'), input = document.getElementById('moveInFiles'), statusEl = document.getElementById('moveInStatus');
+    function say(msg, color) { statusEl.classList.add('show'); statusEl.textContent = msg; statusEl.style.color = color || ''; }
+    btn.addEventListener('click', function () { input.click(); });
+    input.addEventListener('change', function () {
+      var files = pickMoveInFiles(input.files);
+      input.value = '';
+      btn.disabled = true;
+      moveIn(files, say).then(function (msg) { say(msg, '#2F855A'); }, function (err) { say(err.message, '#c0392b'); })
+        .then(function () { btn.disabled = false; });
+    });
+  }
+
   function initBackupNowWidget() {
     var btn = document.getElementById('backupNowBtn');
     if (!btn) return;
@@ -1717,6 +1785,7 @@
     initApiKeysWidget();
     initDataResetWidget();
     initFullExportWidget();
+    initMoveInWidget();
     initBackupNowWidget();
     initRestoreModal();
     initBackupDeleteModal();
